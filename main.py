@@ -45,12 +45,13 @@ T2_SLICES = 3           # Multi-bar slices for Tranche 2 scale-in
 EXIT_SLICES = 5         # Multi-bar slices for exits
 MAX_ACTIVE_SLOTS = 2    # Max simultaneous alpha slots (matches 50% max_weight_bps)
 POS_CAP_BPS = 4950      # Target max position weight per symbol (leaves 50bp buffer below 5000bp cap)
-MAX_SLIP_BPS = 150      # Per-order slippage guard
+MAX_SLIP_BPS = 150      # Per-order slippage guard for entries and normal profit-taking
+URGENT_SLIP_BPS = 350   # Wider slippage cap for stop-loss and end-of-window unwind sells
 
 ENTRY_CUTOFF_REM = 180  # Stop opening new swings with < 180 bars remaining
 UNWIND_REM = 8          # Begin graceful sliced unwind 8 bars before window end
 COMP_START_REM = 28     # Micro compliance fallback window start (only if filled_trades < 20)
-COMP_END_REM = 3        # Micro compliance fallback window end
+COMP_END_REM = 2        # Flatten any compliance micro-position by 2 bars remaining
 MIN_TRADES_TARGET = 20  # Competition guardrail minimum filled trades
 COMP_NOTIONAL = 1_500_000  # $1.50 USDC micro-notional (above $1.00 min_notional)
 
@@ -65,6 +66,7 @@ class SymbolSlot:
         "peak_px",
         "entry_bar",
         "cool_until",
+        "urgent_exit",
     )
 
     def __init__(self, maxlen):
@@ -76,6 +78,7 @@ class SymbolSlot:
         self.peak_px = 0
         self.entry_bar = -1
         self.cool_until = -1
+        self.urgent_exit = False
 
     def reset(self):
         self.mode = "FLAT"
@@ -84,6 +87,7 @@ class SymbolSlot:
         self.entry_px = 0
         self.peak_px = 0
         self.entry_bar = -1
+        self.urgent_exit = False
 
 
 class XStocksMRBot:
@@ -124,7 +128,7 @@ class XStocksMRBot:
             self.fallback_sym = universe[-1] if universe else None
 
         for s in universe:
-            self.slots[s] = SymbolSlot(MEAN_WIN + 5)
+            self.slots[s] = SymbolSlot(MEAN_WIN)
 
     def _avg_cost_price(self, state, sym, slot):
         held = state.positions.get(sym)
@@ -235,22 +239,22 @@ class XStocksMRBot:
 
             if slot.mode == "EXITING":
                 if qty > 0 and len(orders) < self.max_orders:
-                    sl = max(1, slot.slices_left)
+                    sl = max(1, min(slot.slices_left, bars_rem))
                     sq = self._plan_sell(state, sym, 1, sl)
                     if sq > 0:
+                        slip = URGENT_SLIP_BPS if (slot.urgent_exit or bars_rem <= UNWIND_REM) else MAX_SLIP_BPS
                         orders.append({
                             "side": "sell",
                             "symbol": sym,
                             "qty": sq,
-                            "max_slippage_bps": MAX_SLIP_BPS,
+                            "max_slippage_bps": slip,
                         })
                     slot.slices_left = max(0, sl - 1)
                 continue
 
             if slot.mode in ("HOLD", "ENTERING") and qty > 0:
                 h = slot.hist
-                w = min(len(h), MEAN_WIN)
-                mu = sum(h) / w if w > 0 else float(c)
+                mu = sum(h) / len(h) if h else float(c)
                 dev_bp = (c / mu - 1.0) * BPS if mu > 0 else 0.0
                 avg_ep = self._avg_cost_price(state, sym, slot)
                 pnl_bp = (c / avg_ep - 1.0) * BPS if avg_ep > 0 else 0.0
@@ -272,16 +276,18 @@ class XStocksMRBot:
 
                 if reverted or trail_hit or stop_hit or time_hit or unwind_hit:
                     slot.mode = "EXITING"
+                    slot.urgent_exit = bool(stop_hit or unwind_hit)
                     slot.slices_left = min(EXIT_SLICES, max(1, bars_rem))
                     slot.cool_until = bar_idx + (STOP_LOCKOUT if stop_hit else COOLDOWN_BARS)
                     if len(orders) < self.max_orders:
                         sq = self._plan_sell(state, sym, 1, slot.slices_left)
                         if sq > 0:
+                            slip = URGENT_SLIP_BPS if slot.urgent_exit else MAX_SLIP_BPS
                             orders.append({
                                 "side": "sell",
                                 "symbol": sym,
                                 "qty": sq,
-                                "max_slippage_bps": MAX_SLIP_BPS,
+                                "max_slippage_bps": slip,
                             })
                         slot.slices_left = max(0, slot.slices_left - 1)
 
@@ -293,8 +299,7 @@ class XStocksMRBot:
             slot = self.slots[sym]
             if len(slot.hist) < MIN_WARMUP:
                 continue
-            w = min(len(slot.hist), MEAN_WIN)
-            mu = sum(slot.hist) / w
+            mu = sum(slot.hist) / len(slot.hist)
             dev_bp = (present[sym] / mu - 1.0) * BPS if mu > 0 else 0.0
             thr_bp = ENTRY_BP * SYM_VOL_MULT.get(sym, 1.0)
             cands.append((dev_bp / min(-1.0, thr_bp), sym, dev_bp, thr_bp))
@@ -316,7 +321,8 @@ class XStocksMRBot:
             held_val = state.value(sym, qty)
 
             if slot.mode == "ENTERING":
-                if slot.slices_left <= 0:
+                if slot.slices_left <= 0 or bars_rem <= UNWIND_REM:
+                    slot.slices_left = 0
                     slot.mode = "HOLD" if qty > 0 else "FLAT"
                     continue
                 target_bps = int(eff_cap_bps * (T1_FRAC if slot.tranche <= 1 else 1.0))
@@ -403,34 +409,67 @@ class XStocksMRBot:
                             slot.mode = "HOLD"
 
         # --- Phase 3: Late-Window Micro Compliance Fallback (only if < 20 filled trades) ---
-        if COMP_END_REM <= bars_rem <= COMP_START_REM and self.filled_trades < MIN_TRADES_TARGET:
-            cs = self.fallback_sym
-            if cs is not None and cs in present and len(orders) < self.max_orders:
-                held_c = state.positions.get(cs)
-                if held_c is not None and held_c.qty > 0:
+        if self.fallback_sym is not None and self.fallback_sym in present and len(orders) < self.max_orders:
+            held_fb = state.positions.get(self.fallback_sym)
+            if held_fb is not None and held_fb.qty > 0:
+                if self.filled_trades >= MIN_TRADES_TARGET or bars_rem <= COMP_END_REM or bars_rem <= COMP_START_REM:
                     orders.append({
                         "side": "sell",
-                        "symbol": cs,
-                        "qty": held_c.qty,
+                        "symbol": self.fallback_sym,
+                        "qty": held_fb.qty,
+                        "max_slippage_bps": URGENT_SLIP_BPS,
+                    })
+            elif COMP_END_REM < bars_rem <= COMP_START_REM and self.filled_trades < MIN_TRADES_TARGET:
+                amt = self._plan_buy(
+                    state,
+                    self.fallback_sym,
+                    max(COMP_NOTIONAL, self.min_notional + 200_000),
+                    cash_used,
+                    sym_bought,
+                )
+                if amt > 0:
+                    orders.append({
+                        "side": "buy",
+                        "symbol": self.fallback_sym,
+                        "notional_quote_units": amt,
                         "max_slippage_bps": MAX_SLIP_BPS,
                     })
-                else:
-                    amt = self._plan_buy(
-                        state,
-                        cs,
-                        max(COMP_NOTIONAL, self.min_notional + 200_000),
-                        cash_used,
-                        sym_bought,
-                    )
-                    if amt > 0:
-                        orders.append({
-                            "side": "buy",
-                            "symbol": cs,
-                            "notional_quote_units": amt,
-                            "max_slippage_bps": MAX_SLIP_BPS,
-                        })
-                        cash_used += amt
-                        sym_bought[cs] = sym_bought.get(cs, 0) + amt
+                    cash_used += amt
+                    sym_bought[self.fallback_sym] = sym_bought.get(self.fallback_sym, 0) + amt
+        elif COMP_END_REM < bars_rem <= COMP_START_REM and self.filled_trades < MIN_TRADES_TARGET:
+            # Fallback if SPYX bar is missing: use any flat present symbol not in active trade slots
+            for alt in sorted(present.keys()):
+                if len(orders) >= self.max_orders:
+                    break
+                slot = self.slots.get(alt)
+                if slot is not None and slot.mode != "FLAT":
+                    continue
+                held_a = state.positions.get(alt)
+                if held_a is not None and held_a.qty > 0:
+                    orders.append({
+                        "side": "sell",
+                        "symbol": alt,
+                        "qty": held_a.qty,
+                        "max_slippage_bps": URGENT_SLIP_BPS,
+                    })
+                    break
+                amt = self._plan_buy(
+                    state,
+                    alt,
+                    max(COMP_NOTIONAL, self.min_notional + 200_000),
+                    cash_used,
+                    sym_bought,
+                )
+                if amt > 0:
+                    orders.append({
+                        "side": "buy",
+                        "symbol": alt,
+                        "notional_quote_units": amt,
+                        "max_slippage_bps": MAX_SLIP_BPS,
+                    })
+                    cash_used += amt
+                    sym_bought[alt] = sym_bought.get(alt, 0) + amt
+                    break
 
         return orders
 
